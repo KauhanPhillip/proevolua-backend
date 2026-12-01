@@ -144,6 +144,7 @@ class StudentCreate(BaseModel):
     phone: Optional[str] = None
     age: Optional[int] = None
     goal: Optional[str] = None
+    birth_date: Optional[str] = None  # AAAA-MM-DD
     professor_id: int
 
 class Exercise(BaseModel):
@@ -496,6 +497,7 @@ def get_professor_stats(professor_id: int, me: int = Depends(get_current_profess
 def create_student(student: StudentCreate, me: int = Depends(get_current_professor)):
     try:
         payload = student.dict()
+        payload["birth_date"] = payload.get("birth_date") or None
         payload["professor_id"] = me  # sempre o professor logado, nunca o que vier no corpo
         response = supabase.table("students").insert(payload).execute()
         return {"message": "Aluno cadastrado com sucesso!", "data": response.data}
@@ -524,7 +526,8 @@ def update_student(student_id: str, student: StudentCreate, me: int = Depends(ge
             "email": student.email,
             "phone": student.phone,
             "age": student.age,
-            "goal": student.goal
+            "goal": student.goal,
+            "birth_date": (student.birth_date or None),  # texto vazio vira nulo (a coluna é do tipo data)
         }).eq("id", student_id).execute()
         return {"message": "Aluno atualizado com sucesso!", "data": response.data}
     except Exception as e:
