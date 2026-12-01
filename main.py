@@ -41,15 +41,35 @@ def create_token(professor_id: int) -> str:
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
+# Só entra quem foi liberado no banco (coluna professors.approved = true).
+# Guardamos o resultado por 60s para não consultar o banco a cada chamada.
+_APPROVED_CACHE = {}
+
+def _still_approved(professor_id: int) -> bool:
+    now = time.time()
+    hit = _APPROVED_CACHE.get(professor_id)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    try:
+        rows = supabase.table("professors").select("id,approved").eq("id", professor_id).execute().data
+    except Exception:
+        return True  # banco fora do ar: as próximas consultas vão falhar de qualquer jeito
+    ok = bool(rows) and rows[0].get("approved", True) is not False
+    _APPROVED_CACHE[professor_id] = (now, ok)
+    return ok
+
 def get_current_professor(authorization: Optional[str] = Header(None)) -> int:
     """Devolve o id do professor dono do token, ou 401."""
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Sessão expirada. Entre novamente.")
     try:
         payload = jwt.decode(authorization[7:].strip(), JWT_SECRET, algorithms=[JWT_ALG])
-        return int(payload["sub"])
+        professor_id = int(payload["sub"])
     except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Sessão expirada. Entre novamente.")
+    if not _still_approved(professor_id):
+        raise HTTPException(status_code=401, detail="Acesso não liberado.")
+    return professor_id
 
 def hash_password(plain: str) -> str:
     return bcrypt.hashpw(plain.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
@@ -146,7 +166,11 @@ class StudentCreate(BaseModel):
     age: Optional[int] = None
     goal: Optional[str] = None
     birth_date: Optional[str] = None  # AAAA-MM-DD
+    is_active: Optional[bool] = None  # None = não mexer
     professor_id: int
+
+class StudentActive(BaseModel):
+    is_active: bool
 
 class Exercise(BaseModel):
     name: str
@@ -245,6 +269,9 @@ def login(data: LoginRequest):
             _login_fail(key)
             raise HTTPException(status_code=401, detail="E-mail ou senha incorretos")
 
+        if professor.get("approved", True) is False:
+            raise HTTPException(status_code=403, detail="Seu cadastro ainda não foi liberado. Fale com o administrador.")
+
         # Senha antiga em texto puro: troca por hash agora que sabemos qual é
         if not is_hashed(professor.get("password")):
             supabase.table("professors").update(
@@ -287,6 +314,7 @@ def register_professor(data: ProfessorCreate):
             "full_name": data.full_name.strip(),
             "email": email,
             "password": hash_password(data.password),
+            "approved": False,  # só entra depois de liberado no banco
             "age": data.age,
             "birth_date": data.birth_date or None,
             "phone": data.phone,
@@ -294,7 +322,7 @@ def register_professor(data: ProfessorCreate):
             "specialty": data.specialty,
         }).execute()
         row = {k: v for k, v in created.data[0].items() if k != "password"}
-        return {"message": "Cadastro realizado com sucesso!", "data": row}
+        return {"message": "Cadastro recebido! Aguarde a liberação do administrador para entrar.", "data": row}
     except HTTPException:
         raise
     except Exception as e:
@@ -332,12 +360,17 @@ def google_login(data: GoogleLoginRequest):
         if response.data:
             professor = response.data[0]
         else:
-            created = supabase.table("professors").insert({
+            # Conta nova pelo Google: fica pendente até você liberar no banco
+            supabase.table("professors").insert({
                 "email": raw_email.lower(),
                 "full_name": name,
-                "password": secrets.token_urlsafe(32),  # senha aleatória, ninguém digita
+                "password": hash_password(secrets.token_urlsafe(32)),  # senha aleatória (com hash), ninguém digita
+                "approved": False,
             }).execute()
-            professor = created.data[0]
+            raise HTTPException(status_code=403, detail="Seu cadastro ainda não foi liberado. Fale com o administrador.")
+
+        if professor.get("approved", True) is False:
+            raise HTTPException(status_code=403, detail="Seu cadastro ainda não foi liberado. Fale com o administrador.")
 
         return {
             "message": "Login realizado com sucesso!",
@@ -347,6 +380,8 @@ def google_login(data: GoogleLoginRequest):
             "name": professor.get("full_name", name),
             "picture": info.get("picture"),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         print("ERRO NO LOGIN COM GOOGLE:", str(e))
         raise HTTPException(status_code=400, detail="Não foi possível entrar com o Google.")
@@ -504,6 +539,8 @@ def create_student(student: StudentCreate, me: int = Depends(get_current_profess
     try:
         payload = student.dict()
         payload["birth_date"] = payload.get("birth_date") or None
+        if payload.get("is_active") is None:
+            payload.pop("is_active", None)  # deixa valer o padrão do banco (ativo)
         payload["professor_id"] = me  # sempre o professor logado, nunca o que vier no corpo
         response = supabase.table("students").insert(payload).execute()
         return {"message": "Aluno cadastrado com sucesso!", "data": response.data}
@@ -527,15 +564,34 @@ def get_student(student_id: str, me: int = Depends(get_current_professor)):
 def update_student(student_id: str, student: StudentCreate, me: int = Depends(get_current_professor)):
     own_student(student_id, me)
     try:
-        response = supabase.table("students").update({
+        payload = {
             "name": student.name,
             "email": student.email,
             "phone": student.phone,
             "age": student.age,
             "goal": student.goal,
             "birth_date": (student.birth_date or None),  # texto vazio vira nulo (a coluna é do tipo data)
-        }).eq("id", student_id).execute()
+        }
+        if student.is_active is not None:
+            payload["is_active"] = student.is_active
+        response = supabase.table("students").update(payload).eq("id", student_id).execute()
         return {"message": "Aluno atualizado com sucesso!", "data": response.data}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+# Ativa ou desativa o aluno (sem apagar nada do histórico)
+@app.patch("/students/{student_id}/active")
+def set_student_active(student_id: str, body: StudentActive, me: int = Depends(get_current_professor)):
+    own_student(student_id, me)
+    try:
+        response = (
+            supabase.table("students").update({"is_active": body.is_active})
+            .eq("id", student_id).execute()
+        )
+        return {
+            "message": "Aluno ativado!" if body.is_active else "Aluno desativado!",
+            "data": response.data,
+        }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
