@@ -134,6 +134,7 @@ class GoogleLoginRequest(BaseModel):
 class ProfessorUpdate(BaseModel):
     full_name: str
     age: Optional[int] = None
+    birth_date: Optional[str] = None  # AAAA-MM-DD
     phone: Optional[str] = None
     cref: Optional[str] = None
     specialty: Optional[str] = None
@@ -201,6 +202,7 @@ class ProfessorCreate(BaseModel):
     email: str
     password: str
     age: Optional[int] = None
+    birth_date: Optional[str] = None
     phone: Optional[str] = None
     cref: Optional[str] = None
     specialty: Optional[str] = None
@@ -286,6 +288,7 @@ def register_professor(data: ProfessorCreate):
             "email": email,
             "password": hash_password(data.password),
             "age": data.age,
+            "birth_date": data.birth_date or None,
             "phone": data.phone,
             "cref": data.cref,
             "specialty": data.specialty,
@@ -351,7 +354,7 @@ def google_login(data: GoogleLoginRequest):
 
 # --- ROTAS DO PERFIL DO PROFESSOR ---
 # Nunca devolvemos a senha: só estes campos são selecionados
-PROFESSOR_PUBLIC_FIELDS = "id,full_name,email,age,phone,cref,specialty,created_at"
+PROFESSOR_PUBLIC_FIELDS = "id,full_name,email,age,birth_date,phone,cref,specialty,created_at"
 
 def _parse_dt(value):
     if not value:
@@ -384,13 +387,16 @@ def get_professor(professor_id: int, me: int = Depends(get_current_professor)):
 def update_professor(professor_id: int, professor: ProfessorUpdate, me: int = Depends(get_current_professor)):
     same_professor(professor_id, me)
     try:
+        # Só atualiza o que a tela enviou; texto vazio vira nulo (colunas de data e número não aceitam "")
         payload = {
-            "full_name": professor.full_name.strip(),
-            "age": professor.age,
-            "phone": professor.phone,
-            "cref": professor.cref,
-            "specialty": professor.specialty,
+            k: (v.strip() if isinstance(v, str) else v) or None
+            for k, v in professor.dict(exclude_unset=True).items()
         }
+        payload["full_name"] = professor.full_name.strip()
+        if not payload["full_name"]:
+            raise HTTPException(status_code=400, detail="Informe o seu nome")
+        if payload.get("birth_date"):
+            _parse_date(payload["birth_date"], "Data de nascimento")
         supabase.table("professors").update(payload).eq("id", professor_id).execute()
 
         # Confere no banco: com RLS ligado, o Supabase pode ignorar a gravação sem dar erro
